@@ -1,0 +1,131 @@
+name: macOS 26 真机运行环境
+
+# 手动触发：GitHub 仓库 → Actions → macOS 26 真机运行环境 → Run workflow
+# 这是 GitHub 官方提供的真实 macOS 虚拟机（Apple Silicon / Intel），不是模拟器。
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: '运行器（macos-latest = 最新 macOS 26 / Apple Silicon M1）'
+        type: choice
+        options:
+          - macos-latest
+          - macos-26-intel
+          - macos-15
+          - macos-15-intel
+        default: macos-latest
+      command:
+        description: '要在 macOS 上执行的命令（支持多行；需下载的文件请写入 output/ 目录）'
+        type: string
+        default: |
+          sw_vers
+          uname -a
+          echo "Hello from a REAL macOS runner!"
+      upload_output:
+        description: '是否把 output/ 目录打包为可下载产物'
+        type: boolean
+        default: true
+      interactive_ssh:
+        description: '开启交互式 SSH（需先配置 Tailscale secrets）'
+        type: boolean
+        default: false
+      keep_alive_minutes:
+        description: 'SSH 会话保持时长（分钟，1-120）'
+        type: string
+        default: '30'
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner }}
+    # GitHub 单 job 最长 6 小时；公有仓库免费，私有仓库按分钟计费
+    timeout-minutes: 180
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          echo "================================================"
+          echo "       真实 macOS 运行环境已就绪"
+          echo "================================================"
+          sw_vers
+          echo "架构     : $(uname -m)"
+          echo "内核     : $(uname -r)"
+          echo "主机名   : $(hostname)"
+          echo "用户     : $(whoami)"
+          echo "------------------------------------------------"
+          echo "预装工具:"
+          xcodebuild -version 2>/dev/null | head -2 || echo "  Xcode: 未安装"
+          swift --version 2>/dev/null | head -1 || true
+          brew --version 2>/dev/null | head -1 || echo "  Homebrew: 未安装"
+          python3 --version 2>/dev/null || true
+          node --version 2>/dev/null || true
+          echo "================================================"
+
+      - name: 执行自定义命令
+        id: usercmd
+        continue-on-error: true
+        env:
+          # 通过环境变量传入，避免命令中的特殊字符污染 shell
+          USER_COMMAND: ${{ inputs.command }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p output
+          printf '%s\n' "$USER_COMMAND" > /tmp/user_command.sh
+          echo "===== 开始执行用户命令 ====="
+          bash /tmp/user_command.sh 2>&1 | tee output/command.log
+          echo "===== 用户命令执行完毕 ====="
+
+      - name: 上传产物（output/ 目录）
+        if: ${{ inputs.upload_output }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-output-${{ github.run_number }}
+          path: output/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      # 可选：通过 Tailscale 获得一个能实时敲命令的 macOS SSH 终端
+      # tmate 公共服务器已于 2025-07 关闭，故改用 Tailscale 私有网络
+      - name: 接入 Tailscale 私有网络
+        if: ${{ inputs.interactive_ssh }}
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          version: latest
+
+      - name: 开启 SSH 并输出连接方式
+        if: ${{ inputs.interactive_ssh }}
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          sudo systemsetup -setremotelogin on
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_PUBLIC_KEY" > "$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          IP="$(tailscale ip -4 2>/dev/null | head -1)"
+          echo "================================================"
+          echo "  SSH 连接信息（会话保持 ${{ inputs.keep_alive_minutes }} 分钟）"
+          echo "================================================"
+          echo "  ssh $(whoami)@${IP:-<未获取到 IP，请检查 Tailscale>}"
+          echo "  节点管理: https://login.tailscale.com/admin/machines"
+          echo "================================================"
+
+      - name: 保持 SSH 会话
+        if: ${{ inputs.interactive_ssh }}
+        run: sleep $(( ${{ inputs.keep_alive_minutes }} * 60 ))
+
+      - name: 若用户命令失败则标记 job 失败
+        if: ${{ steps.usercmd.outcome == 'failure' }}
+        run: |
+          echo "用户命令执行失败，请查看上面 '执行自定义命令' 步骤的日志。"
+          exit 1
